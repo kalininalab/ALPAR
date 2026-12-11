@@ -257,6 +257,8 @@ Available Classification algorithms: Random Forest, Support Vector Machine and G
     - Save model, `--save_model`: Save model
     - Feature importance analysis, `--feature_importance_analysis`: Analyze important features in the model with gini importance (for RF & GB) or permutation importance (for SVM, RF and GB)
     - Datasail, `--sail`: Splits data into training, validation and test sets against information leakage to train better models. Parameters are selected on the validation set (`--validation_split`, default 0.10) and the test set (`--test_train_split`, default 0.10) is only used for the final evaluation. If DataSAIL cannot split the data, it is retried with more relaxed epsilon/delta values (and without stratification if `--sail_stratify` was used); if that also fails, a random split is used and a warning is printed (attempts are logged in `datasail/datasail_attempts.log`). Requires text file that contains path of each strain per line. It can be found in create_binary_tables output path as `strains.txt` 
+    - Task, `--task`: `classification` (default) for binary 0/1 phenotypes or `regression` for continuous phenotypes such as MIC values, see [Regression (MIC values)](#regression-mic-values)
+    - Protein report, `--reference_genbank` / `--no_protein_report`: after feature importance analysis an interactive HTML report is created, see [Protein Report](#protein-report)
 
     More optional arguments can be found in help page: 
     `````shell
@@ -266,6 +268,34 @@ Available Classification algorithms: Random Forest, Support Vector Machine and G
 Basic usage:
 `````shell
 alpar ml -i example/example_output/binary_mutation_table.tsv -p example/example_output/phenotype_table.tsv -o example_output/ -a amikacin
+`````
+
+### Regression (MIC values)
+
+With `--task regression` the phenotype column is treated as a continuous value, e.g. a MIC, and regression models are trained (all `--ml_algorithm` choices are supported: `rf`, `xgb`, `gb`, `histgb`, `svm` (SVR) and `lr` (elastic net)).
+
+- Phenotype values can be plain numbers (`0.5`, `4`) or censored MICs (`<=0.25`, `>32`, `≤1`), censored values are replaced by their bound. For combination drugs (`8/4`) the first component is used. Empty, `NA`, `nan` and `-` cells are skipped. Note: unlike classification, `2` is a valid value here and is not treated as missing.
+- `--mic_transform`: `log2` (default) trains on log2(MIC), so one unit is one two-fold dilution. Use `none` for phenotypes that can be zero or negative.
+- `--scoring`: metric used for parameter selection, `R2` (default), `RMSE`, `MAE` or `EA` (essential agreement, fraction of predictions within ±1 dilution of the true MIC, needs `log2`).
+- `--sail_stratify` bins the values into quantiles so DataSAIL can stratify continuous phenotypes.
+- Outputs: `*_REGRESSION_Result` (R2, RMSE, MAE, Pearson/Spearman, essential and exact agreement), `*_REGRESSION_test_predictions.tsv` (true and predicted values on log2 and MIC scale), `*_best_params.txt`, the model (`--save_model`, with a `*_model_info.txt` that records the transform; predictions of the `prediction` command are on the transformed scale, i.e. log2(MIC)) and the feature importance files.
+
+`````shell
+alpar ml -i binary_mutation_table.tsv -p mic_table.tsv -o output/ -a ciprofloxacin --task regression --ml_algorithm rf --feature_importance_analysis
+`````
+
+## Protein Report
+
+Creates a self-contained, interactive HTML report (works offline) from a feature importance file: every protein with important mutations gets a track that shows where the mutations are (stick height = importance, colour = effect: missense, synonymous, stop, frameshift, ...), the protein sequence with mutated residues highlighted (if a GenBank reference is given) and a searchable, sortable table of all important features, including gene presence/absence features.
+
+The report is created automatically by `alpar ml --feature_importance_analysis` next to the FIA file (`*_FIA_*_protein_report.html`), unless `--no_protein_report` is used. Give `--reference_genbank` to include protein sequences. It can also be created for existing results:
+
+- Input, `-i`: feature importance file of the ml step (`*_FIA_gini`, `*_FIA_permutation_importance`, ...)
+- Annotation, `--annotation`: `mutations_annotations.tsv` from the create_binary_tables output. Files created by this version also contain amino acid positions and protein lengths; with older files the protein length is estimated from the mutations.
+- Optional: `-o` output HTML path, `--reference_genbank`, `-a` antibiotic name, `--title`
+
+`````shell
+alpar protein_report -i output/ml/seed_42_testsize_0.1_resampling_holdout_RF_FIA_gini --annotation output/mutations_annotations.tsv --reference_genbank reference.gbk -a amikacin
 `````
 
 ## Citation

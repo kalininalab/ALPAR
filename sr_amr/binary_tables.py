@@ -593,15 +593,20 @@ def annotation_file_from_snippy(snippy_output_folder, output_folder):
                 lines = infile.readlines()
             
             for line in lines[1:]:
-                splitted = line.split("\t")
+                # snps.tab: CHROM POS TYPE REF ALT EVIDENCE FTYPE STRAND NT_POS AA_POS EFFECT LOCUS_TAG GENE PRODUCT
+                splitted = [column.strip() for column in line.rstrip("\n").split("\t")]
+                if len(splitted) < 5:
+                    continue
+                splitted += [""] * (14 - len(splitted))
                 mutation = f"'{splitted[1]}','{splitted[3]}:{splitted[4]}','{splitted[2]}'"
                 if not mutation in annotation_dict.keys():
-                    annotation_dict[mutation] = [splitted[10], splitted[12], splitted[13]]
+                    # EFFECT, GENE, PRODUCT first (read by fia_file_annotation), then the extra columns used by the protein report
+                    annotation_dict[mutation] = [splitted[10], splitted[12], splitted[13], splitted[6], splitted[7], splitted[8], splitted[9], splitted[11]]
 
     with open(os.path.join(output_folder, "mutations_annotations.tsv"), "w") as ofile:
-        ofile.write(f"Mutation\tEFFECT\tGENE\tPRODUCT\n")
+        ofile.write(f"Mutation\tEFFECT\tGENE\tPRODUCT\tFTYPE\tSTRAND\tNT_POS\tAA_POS\tLOCUS_TAG\n")
         for key in annotation_dict.keys():
-            ofile.write(f"{key}\t{annotation_dict[key][0]}\t{annotation_dict[key][1]}\t{annotation_dict[key][2]}")
+            ofile.write(key + "\t" + "\t".join(annotation_dict[key]) + "\n")
 
 # After addition of gene presence absence with panaroo, some values become "0.0" or "1.0" instead of "0" or "1". This function changes them to "0" or "1"
 def table_binary_maker(binary_mutation_table):

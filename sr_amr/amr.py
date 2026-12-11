@@ -328,7 +328,15 @@ def main():
     parser_ml.add_argument(
         '--cv', type=int, help='applies Cross-Validation with given number of splits, default=4', default=4)
     parser_ml.add_argument(
-        '--scoring', type=str, help='scoring method for cross-validation, available selections: [MCC,accuracy,f1,roc_auc], default=MCC', default="MCC")
+        '--scoring', type=str, help='scoring method for parameter selection, available selections for classification: [MCC,accuracy,f1,roc_auc] (default=MCC), for regression: [R2,RMSE,MAE,EA] (default=R2), EA: essential agreement, fraction of predictions within +/-1 two-fold dilution of the true MIC', default=None)
+    parser_ml.add_argument('--task', type=str, choices=["classification", "regression"],
+                           help='learning task, classification for binary (0/1) phenotypes, regression for continuous phenotypes such as MIC values, default=classification', default="classification")
+    parser_ml.add_argument('--mic_transform', type=str, choices=["log2", "none"],
+                           help='only for --task regression, transform applied to the continuous phenotype before training, log2 turns two-fold MIC dilutions into unit steps, use none for phenotypes that can be zero or negative, default=log2', default="log2")
+    parser_ml.add_argument('--reference_genbank', type=str,
+                           help='reference genome in GenBank format, if given, protein sequences are shown in the interactive protein annotation report, default=None', default=None)
+    parser_ml.add_argument('--no_protein_report', action='store_true',
+                           help='do not create the interactive protein annotation HTML report after feature importance analysis, default=False')
     parser_ml.add_argument('--save_model', action='store_true',
                            help='save the ml model, default=False')
     parser_ml.add_argument('--feature_importance_analysis', action='store_true',
@@ -356,6 +364,23 @@ def main():
     parser_ml.add_argument('--verbosity', type=int,
                            help='verbosity level, default=1', default=1)
     parser_ml.set_defaults(func=ml_pipeline)
+
+    ##############################################################################################################
+    # Interactive protein annotation report
+
+    parser_protein_report = subparsers.add_parser(
+        'protein_report', help='create an interactive HTML report that shows important features on their proteins')
+    parser_protein_report.add_argument('-i', '--input', type=str,
+                                       help='feature importance analysis file created by the ml step (e.g. *_FIA_gini or *_FIA_permutation_importance)', required=True)
+    parser_protein_report.add_argument('--annotation', type=str,
+                                       help='mutation annotation file, mutations_annotations.tsv in the create_binary_tables output folder', required=True)
+    parser_protein_report.add_argument('-o', '--output', type=str,
+                                       help='output HTML file path, default=<input>_protein_report.html', default=None)
+    parser_protein_report.add_argument('--reference_genbank', type=str,
+                                       help='reference genome in GenBank format, if given, protein sequences are shown in the report, default=None', default=None)
+    parser_protein_report.add_argument('-a', '--antibiotic', type=str, help='antibiotic name shown in the report, default=None', default=None)
+    parser_protein_report.add_argument('--title', type=str, help='report title, default=None', default=None)
+    parser_protein_report.set_defaults(func=protein_report_pipeline)
 
     ##############################################################################################################
     # Create StructMAn input
@@ -1295,7 +1320,11 @@ datasail_pre_precessor(
             sail_max_time = args.sail_max_time
         else:
             sail_max_time = 600
-        if args.sail_stratify:
+        if args.sail_stratify and getattr(args, "task", "classification") == "regression":
+            # DataSAIL stratifies on labels: continuous phenotypes are binned into quantile bins
+            from sr_amr.ml_regression import stratification_labels_for_datasail
+            phenotype_df_dict = stratification_labels_for_datasail(args.phenotype, args.antibiotic, args.mic_transform)
+        elif args.sail_stratify:
             import pandas as pd
             phenotype_df = pd.read_csv(f'{args.phenotype}', sep='\t', index_col=0)
             phenotype_df_dict = phenotype_df.T.to_dict(orient='index')
@@ -1438,10 +1467,21 @@ def ml_pipeline(args):
         print("Error: ML algorithm is not accepted.")
         sys.exit(1)
 
-    accepted_scoring_methods = ["MCC", "accuracy", "f1", "roc_auc"]
+    if args.task == "regression":
+        from sr_amr.ml_regression import ACCEPTED_REGRESSION_SCORING
+        accepted_scoring_methods = ACCEPTED_REGRESSION_SCORING
+        if args.scoring is None:
+            args.scoring = "R2"
+        if args.scoring == "EA" and args.mic_transform != "log2":
+            print("Error: EA scoring needs --mic_transform log2.")
+            sys.exit(1)
+    else:
+        accepted_scoring_methods = ["MCC", "accuracy", "f1", "roc_auc"]
+        if args.scoring is None:
+            args.scoring = "MCC"
 
     if args.scoring not in accepted_scoring_methods:
-        print("Error: Scoring method is not accepted.")
+        print(f"Error: Scoring method is not accepted for {args.task}, available selections: {accepted_scoring_methods}.")
         sys.exit(1)
 
     PRPS_flag = False
@@ -1580,6 +1620,9 @@ def ml_pipeline(args):
     with open(os.path.join(ml_output, "log_file.txt"), "w", buffering=1) as log_file:  # line-buffered so progress shows up live
         with contextlib.redirect_stdout(log_file), contextlib.redirect_stderr(log_file):
             with open(os.path.join(ml_output, "parameters.txt"), "w") as parameters_file:
+                parameters_file.write(f"Task: {args.task}\n")
+                if args.task == "regression":
+                    parameters_file.write(f"MIC transform: {args.mic_transform}\n")
                 parameters_file.write(f"ML algorithm: {args.ml_algorithm}\n")
                 parameters_file.write(f"Scoring method: {args.scoring}\n")
                 parameters_file.write(f"Test train split: {args.test_train_split}\n")
@@ -1601,16 +1644,23 @@ def ml_pipeline(args):
                     parameters_file.write(f"DataSAIL solver used for data split: {args.sail_solver}\n")
                     parameters_file.write(f"DataSAIL max time used for data split: {args.sail_max_time}\n")
                     parameters_file.write(f"DataSAIL stratify used for data split: {args.sail_stratify}\n")
-            fia_file = combined_ml(binary_mutation_table_path, args.phenotype, args.antibiotic, args.random_state, args.cv, args.test_train_split, ml_output, args.threads, ml_temp, args.ram, args.ml_algorithm, args.feature_importance_analysis, args.save_model, resampling_strategy=args.resampling_strategy, custom_scorer="MCC", fia_repeats=5, n_estimators=args.n_estimators, max_depth=args.max_depth, min_samples_leaf=args.min_samples_leaf, min_samples_split=args.min_samples_split, train=train_strains, test=test_strains, validation=validation_strains, validation_size=args.validation_split, stratify=stratiy_random_split, feature_importance_analysis_strategy=args.feature_importance_analysis_strategy, important_feature_limit=args.important_feature_limit, param_grid_size=args.param_grid_size, param_grid_low_memory_mode= args.param_grid_low_memory_mode, parameter_search_strategy=args.parameter_search_strategy, parameter_search_n_iter=args.parameter_search_n_iter, device=args.device) 
+            if args.task == "regression":
+                from sr_amr.ml_regression import regression_ml
+                fia_file = regression_ml(binary_mutation_table_path, args.phenotype, args.antibiotic, args.random_state, args.cv, args.test_train_split, ml_output, args.threads, ml_temp, args.ram, args.ml_algorithm, feature_importance_analysis=args.feature_importance_analysis, save_model=args.save_model, resampling_strategy=args.resampling_strategy, custom_scorer=args.scoring, fia_repeats=args.feature_importance_analysis_number_of_repeats, train=train_strains, test=test_strains, validation=validation_strains, validation_size=args.validation_split, stratify=stratiy_random_split, feature_importance_analysis_strategy=args.feature_importance_analysis_strategy, important_feature_limit=args.important_feature_limit, param_grid_size=args.param_grid_size, parameter_search_strategy=args.parameter_search_strategy, parameter_search_n_iter=args.parameter_search_n_iter, device=args.device, mic_transform=args.mic_transform)
+            else:
+                fia_file = combined_ml(binary_mutation_table_path, args.phenotype, args.antibiotic, args.random_state, args.cv, args.test_train_split, ml_output, args.threads, ml_temp, args.ram, args.ml_algorithm, args.feature_importance_analysis, args.save_model, resampling_strategy=args.resampling_strategy, custom_scorer="MCC", fia_repeats=5, n_estimators=args.n_estimators, max_depth=args.max_depth, min_samples_leaf=args.min_samples_leaf, min_samples_split=args.min_samples_split, train=train_strains, test=test_strains, validation=validation_strains, validation_size=args.validation_split, stratify=stratiy_random_split, feature_importance_analysis_strategy=args.feature_importance_analysis_strategy, important_feature_limit=args.important_feature_limit, param_grid_size=args.param_grid_size, param_grid_low_memory_mode= args.param_grid_low_memory_mode, parameter_search_strategy=args.parameter_search_strategy, parameter_search_n_iter=args.parameter_search_n_iter, device=args.device) 
 
     if args.feature_importance_analysis:
+        annotation_file_for_fia = None
         if args.annotation:
-            if os.path.exists(fia_file):
+            annotation_file_for_fia = args.annotation
+            if fia_file and os.path.exists(fia_file):
                 print(f"Annotating feature importance analysis file {fia_file}...")
                 fia_file_annotation(fia_file, args.annotation)
                 print(
                     f"Annotated feature importance analysis file is created, can be found in {fia_file}")
         elif os.path.exists(os.path.join(args.output, "mutations_annotations.tsv")):
+            annotation_file_for_fia = os.path.join(args.output, "mutations_annotations.tsv")
             print(f"Annotating feature importance analysis file {fia_file}...")
             fia_file_annotation(fia_file, os.path.join(args.output, "mutations_annotations.tsv"))
             print(
@@ -1620,6 +1670,17 @@ def ml_pipeline(args):
             print("Warning: Annotations file does not exist.")
             print(
                 "Feature importance analysis file will not be annotated.")
+
+        if fia_file and os.path.exists(fia_file) and not args.no_protein_report:
+            from sr_amr.protein_report import create_protein_annotation_report
+            report_path = f"{fia_file}_protein_report.html"
+            try:
+                create_protein_annotation_report(fia_file, report_path, annotation_file=annotation_file_for_fia,
+                                                 genbank_file=args.reference_genbank, antibiotic=args.antibiotic,
+                                                 model=args.ml_algorithm, task=args.task)
+                print(f"Interactive protein annotation report is created, can be found in {report_path}")
+            except Exception as e:
+                print(f"Warning: Protein annotation report could not be created: {e}")
 
     if not args.keep_temp_files:
         print(f"Removing temp folder {ml_temp}...")
@@ -1631,6 +1692,21 @@ def ml_pipeline(args):
     end_time = time.time()
 
     print(time_function(start_time, end_time))
+
+
+def protein_report_pipeline(args):
+
+    from sr_amr.protein_report import create_protein_annotation_report
+
+    for path, name in ((args.input, "Feature importance file"), (args.annotation, "Annotation file"), (args.reference_genbank, "Reference GenBank file")):
+        if path is not None and not os.path.exists(path):
+            print(f"Error: {name} {path} does not exist.")
+            sys.exit(1)
+
+    output = args.output or f"{args.input}_protein_report.html"
+    create_protein_annotation_report(args.input, output, annotation_file=args.annotation, genbank_file=args.reference_genbank,
+                                     title=args.title, antibiotic=args.antibiotic)
+    print(f"Interactive protein annotation report is created, can be found in {os.path.abspath(output)}")
 
 
 def binary_table_threshold(args):

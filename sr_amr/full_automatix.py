@@ -271,6 +271,8 @@ def automatix_runner(args):
 
                 if not args.no_feature_importance_analysis:
                     ml_script += " --feature_importance_analysis"
+                    if str(args.reference).lower().endswith((".gbk", ".gb", ".gbff", ".genbank")):
+                        ml_script += f" --reference_genbank '{args.reference}'"
 
                 if not args.no_datasail:
                     ml_script += f" --sail '{args.output}/strains.txt'"
