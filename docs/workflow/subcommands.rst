@@ -199,14 +199,46 @@ Available classification algorithms: Random Forest, Support Vector Machine, and 
     - **Feature importance analysis**, ``--feature_importance_analysis``: Analyze important features in the model with Gini importance (for RF, GB & XGB) or permutation importance (for SVM, RF, GB & XGB).
     - **Datasail**, ``--sail``: Splits data into training, validation and test sets against information leakage to train better models. Parameters are selected on the validation set (``--validation_split``, default 0.10) and the test set (``--test_train_split``, default 0.10) is only used for the final evaluation. If DataSAIL cannot split the data, it is retried with more relaxed epsilon/delta values (and without stratification if ``--sail_stratify`` was used); if that also fails, a random split is used and a warning is printed (attempts are logged in ``datasail/datasail_attempts.log``). Requires a text file that contains the path of each strain per line. It can be found in the ``create_binary_tables`` output path as ``strains.txt``.
 
+    - **Task**, ``--task``: ``classification`` (default) for binary 0/1 phenotypes or ``regression`` for continuous phenotypes such as MIC values (see below).
+    - **Protein report**, ``--reference_genbank`` / ``--no_protein_report``: after feature importance analysis an interactive HTML protein report is created (see `Protein Report`_).
+
     More optional arguments can be found in the help page:
 
     .. code-block:: shell
 
         alpar ml -h
 
+**Regression (MIC values)**:
+
+With ``--task regression`` the phenotype column is treated as a continuous value (e.g. MIC) and regression models are trained. All ``--ml_algorithm`` choices are supported: ``rf``, ``xgb``, ``gb``, ``histgb``, ``svm`` (SVR) and ``lr`` (elastic net).
+
+- Phenotype values can be plain numbers (``0.5``, ``4``) or censored MICs (``<=0.25``, ``>32``); censored values are replaced by their bound. For combination drugs (``8/4``) the first component is used. Empty, ``NA``, ``nan`` and ``-`` cells are skipped; unlike classification, ``2`` is a valid value.
+- ``--mic_transform``: ``log2`` (default, one unit = one two-fold dilution) or ``none``.
+- ``--scoring``: ``R2`` (default), ``RMSE``, ``MAE`` or ``EA`` (essential agreement: prediction within ±1 dilution, needs ``log2``).
+- ``--sail_stratify`` bins the values into quantiles so DataSAIL can stratify continuous phenotypes.
+- Outputs: ``*_REGRESSION_Result`` (R2, RMSE, MAE, Pearson/Spearman, essential and exact agreement), ``*_REGRESSION_test_predictions.tsv``, ``*_best_params.txt``, the model (``--save_model``) and feature importance files. Predictions of the ``prediction`` command are on the transformed scale (log2(MIC)).
+
+.. code-block:: shell
+
+    alpar ml -i binary_mutation_table.tsv -p mic_table.tsv -o output/ -a ciprofloxacin --task regression --ml_algorithm rf --feature_importance_analysis
+
 **Basic usage**:
 
 .. code-block:: shell
 
     alpar ml -i example/example_output/binary_mutation_table.tsv -p example/example_output/phenotype_table.tsv -o example_output/ -a amikacin
+
+Protein Report
+#######
+
+Creates a self-contained, interactive HTML report from a feature importance file: one track per protein with the important mutations (stick height = importance, colour = effect class), the protein sequence with mutated residues highlighted (with ``--reference_genbank``) and a searchable, sortable table of all important features. It is created automatically by ``alpar ml --feature_importance_analysis`` (disable with ``--no_protein_report``) and can be created for existing results:
+
+- **Input**, ``-i``: Feature importance file of the ml step (``*_FIA_gini``, ``*_FIA_permutation_importance``, ...).
+- **Annotation**, ``--annotation``: ``mutations_annotations.tsv`` from the ``create_binary_tables`` output.
+- **Optional arguments**: ``-o`` output HTML path, ``--reference_genbank``, ``-a`` antibiotic name, ``--title``.
+
+**Basic usage**:
+
+.. code-block:: shell
+
+    alpar protein_report -i output/ml/seed_42_testsize_0.1_resampling_holdout_RF_FIA_gini --annotation output/mutations_annotations.tsv --reference_genbank reference.gbk
