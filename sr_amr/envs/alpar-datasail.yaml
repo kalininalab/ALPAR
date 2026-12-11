@@ -9,5 +9,6 @@ dependencies:
   - pip
   - mash=2.3
   - datasail=1.3.0
+  - scikit-learn=1.3.2  # datasail 1.3.0 uses AgglomerativeClustering(affinity=...), removed in scikit-learn 1.4
   - pip:
     - GraKeL==0.1.10
