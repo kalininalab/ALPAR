@@ -294,7 +294,7 @@ def main():
     parser_ml.add_argument('--test_strains_file', type=str,
                            help='test strains file path', default=None)
     parser_ml.add_argument('--validation_strains_file', type=str,
-                            help='validation strains file path', default=None)
+                            help='validation strains file path, used for parameter selection, default=None', default=None)
     parser_ml.add_argument('--overwrite', action='store_true',
                            help='overwrite the output folder if exists, default=False')
     parser_ml.add_argument(
@@ -308,7 +308,9 @@ def main():
     parser_ml.add_argument('--ml_algorithm', type=str,
                            help='classification algorithm to be used, available selections: [rf, svm, gb, histgb, xgb], default=rf', default="rf")
     parser_ml.add_argument('--test_train_split', type=float,
-                           help='test train split ratio, default=0.20', default=0.20)
+                           help='fraction of the whole data used as test set, default=0.10', default=0.10)
+    parser_ml.add_argument('--validation_split', type=float,
+                           help='fraction of the whole data used as validation set for parameter selection (train = 1 - test - validation), default=0.10', default=0.10)
     parser_ml.add_argument('--random_state', type=int,
                            help='random state, default=42', default=42)
     parser_ml.add_argument('--n_estimators', type=int,
@@ -1199,7 +1201,7 @@ def prps_pipeline(args):
 def _run_datasail_pipeline(args):
     """
     Run DataSAIL pipeline for data splitting against information leakage.
-    Returns: tuple of (train_strains, test_strains, datasail_output)
+    Returns: tuple of (train_strains, validation_strains, test_strains, datasail_output)
     Runs in the alpar-datasail conda environment via subprocess.
     """
     import json
@@ -1209,6 +1211,7 @@ def _run_datasail_pipeline(args):
     ensure_conda_env("alpar-datasail")
     
     train_strains = []
+    validation_strains = []
     test_strains = []
     
     datasail_temp = os.path.join(args.temp, "datasail")
@@ -1309,10 +1312,10 @@ sys.path.insert(0, '{os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 from sr_amr.ds import datasail_runner
 import json
 
-datasail_output_result = datasail_runner(
+datasail_output_result, datasail_info = datasail_runner(
     '{distance_matrix}', 
     '{datasail_output}',
-    splits={repr([float(1-args.test_train_split), float(args.test_train_split)])}, 
+    splits={repr([float(1-args.test_train_split-args.validation_split), float(args.validation_split), float(args.test_train_split)])}, 
     cpus={args.threads}, 
     epsilon={args.sail_epsilon}, 
     delta={args.sail_delta}, 
@@ -1321,7 +1324,7 @@ datasail_output_result = datasail_runner(
     df_dict={repr(phenotype_df_dict)}, 
     antibiotic='{args.antibiotic}'
 )
-print(json.dumps({{'datasail_output': datasail_output_result}}))
+print(json.dumps({{'datasail_output': datasail_output_result, 'datasail_info': datasail_info}}))
 """
         ]
         
@@ -1332,16 +1335,30 @@ print(json.dumps({{'datasail_output': datasail_output_result}}))
             sys.exit(1)
         
         # Parse output to get datasail_output path
+        datasail_fallback = False
         try:
-            output_data = json.loads(result.stdout.split('\n')[-2])
+            json_line = [l for l in result.stdout.split('\n') if l.startswith('{"datasail_output"')][-1]
+            output_data = json.loads(json_line)
             datasail_output = output_data['datasail_output']
-        except:
+            datasail_fallback = output_data['datasail_info']['fallback']
+            for message in output_data['datasail_info']['messages']:
+                print(f"[DataSAIL] {message}")
+            os.makedirs(datasail_output, exist_ok=True)
+            with open(os.path.join(datasail_output, "datasail_attempts.log"), "w") as attempts_log:
+                attempts_log.write("\n".join(output_data['datasail_info']['messages']) + "\n")
+        except Exception:
             # If parsing fails, assume it's still the original path
             pass
 
         if not args.keep_temp_files:
             print(f"Removing temp folder {datasail_temp}...")
             temp_folder_remover(datasail_temp)
+
+        if datasail_fallback:
+            print("WARNING: DataSAIL could not split the data, even with relaxed epsilon/delta values. "
+                  "A RANDOM train/validation/test split will be used instead, so results may be affected by information leakage between related strains. "
+                  f"See {os.path.join(datasail_output, 'datasail_attempts.log')} for details.")
+            return [], [], [], datasail_output
 
         if not os.path.exists(os.path.join(datasail_output, "splits.tsv")):
             print(
@@ -1354,10 +1371,15 @@ print(json.dumps({{'datasail_output': datasail_output_result}}))
             splitted = line.split("\t")
             if splitted[1].strip() == "train":
                 train_strains.append(splitted[0].strip())
+            elif splitted[1].strip() == "validation":
+                validation_strains.append(splitted[0].strip())
             elif splitted[1].strip() == "test":
                 test_strains.append(splitted[0].strip())
-    
-    return train_strains, test_strains, datasail_output
+
+    if len(validation_strains) == 0:
+        print(f"Warning: The DataSAIL split in {datasail_output} has no validation set (it was probably created by an older version). Remove splits.tsv and re-run to get a train/validation/test split.")
+
+    return train_strains, validation_strains, test_strains, datasail_output
 
 
 
@@ -1456,8 +1478,16 @@ def ml_pipeline(args):
 
     print(f"Binary mutation table that will be used for model can be found in the {os.path.join(ml_output,binary_table_path_used_for_model)}")
 
-    if float(args.test_train_split) < 0 or float(args.test_train_split) > 1:
+    if float(args.test_train_split) <= 0 or float(args.test_train_split) >= 1:
         print("Error: Test train split should be between 0 and 1.")
+        sys.exit(1)
+
+    if float(args.validation_split) <= 0 or float(args.validation_split) >= 1:
+        print("Error: Validation split should be between 0 and 1.")
+        sys.exit(1)
+
+    if float(args.test_train_split) + float(args.validation_split) >= 1:
+        print("Error: Test split and validation split together should be smaller than 1.")
         sys.exit(1)
 
     if int(args.random_state) < 0:
@@ -1485,11 +1515,11 @@ def ml_pipeline(args):
     validation_strains = []
 
     if args.sail:
-        if args.train_strains_file or args.test_strains_file:
-            print("Error: If you want to use DataSAIL as data split, train and test strains files should not be provided.")
+        if args.train_strains_file or args.test_strains_file or args.validation_strains_file:
+            print("Error: If you want to use DataSAIL as data split, train, validation and test strains files should not be provided.")
             sys.exit(1)
 
-        train_strains, test_strains, _ = _run_datasail_pipeline(args)
+        train_strains, validation_strains, test_strains, _ = _run_datasail_pipeline(args)
 
     if args.train_strains_file and args.test_strains_file:
         if os.path.exists(args.train_strains_file):
@@ -1547,12 +1577,13 @@ def ml_pipeline(args):
 
     print("Running ML pipeline...")
 
-    with open(os.path.join(ml_output, "log_file.txt"), "w") as log_file:
+    with open(os.path.join(ml_output, "log_file.txt"), "w", buffering=1) as log_file:  # line-buffered so progress shows up live
         with contextlib.redirect_stdout(log_file), contextlib.redirect_stderr(log_file):
             with open(os.path.join(ml_output, "parameters.txt"), "w") as parameters_file:
                 parameters_file.write(f"ML algorithm: {args.ml_algorithm}\n")
                 parameters_file.write(f"Scoring method: {args.scoring}\n")
                 parameters_file.write(f"Test train split: {args.test_train_split}\n")
+                parameters_file.write(f"Validation split: {args.validation_split}\n")
                 parameters_file.write(f"Random state: {args.random_state}\n")
                 parameters_file.write(f"Number of threads: {args.threads}\n")
                 parameters_file.write(f"Amount of ram: {args.ram}\n")
@@ -1570,7 +1601,7 @@ def ml_pipeline(args):
                     parameters_file.write(f"DataSAIL solver used for data split: {args.sail_solver}\n")
                     parameters_file.write(f"DataSAIL max time used for data split: {args.sail_max_time}\n")
                     parameters_file.write(f"DataSAIL stratify used for data split: {args.sail_stratify}\n")
-            fia_file = combined_ml(binary_mutation_table_path, args.phenotype, args.antibiotic, args.random_state, args.cv, args.test_train_split, ml_output, args.threads, ml_temp, args.ram, args.ml_algorithm, args.feature_importance_analysis, args.save_model, resampling_strategy=args.resampling_strategy, custom_scorer="MCC", fia_repeats=5, n_estimators=args.n_estimators, max_depth=args.max_depth, min_samples_leaf=args.min_samples_leaf, min_samples_split=args.min_samples_split, train=train_strains, test=test_strains, validation=validation_strains, stratify=stratiy_random_split, feature_importance_analysis_strategy=args.feature_importance_analysis_strategy, important_feature_limit=args.important_feature_limit, param_grid_size=args.param_grid_size, param_grid_low_memory_mode= args.param_grid_low_memory_mode, parameter_search_strategy=args.parameter_search_strategy, parameter_search_n_iter=args.parameter_search_n_iter, device=args.device) 
+            fia_file = combined_ml(binary_mutation_table_path, args.phenotype, args.antibiotic, args.random_state, args.cv, args.test_train_split, ml_output, args.threads, ml_temp, args.ram, args.ml_algorithm, args.feature_importance_analysis, args.save_model, resampling_strategy=args.resampling_strategy, custom_scorer="MCC", fia_repeats=5, n_estimators=args.n_estimators, max_depth=args.max_depth, min_samples_leaf=args.min_samples_leaf, min_samples_split=args.min_samples_split, train=train_strains, test=test_strains, validation=validation_strains, validation_size=args.validation_split, stratify=stratiy_random_split, feature_importance_analysis_strategy=args.feature_importance_analysis_strategy, important_feature_limit=args.important_feature_limit, param_grid_size=args.param_grid_size, param_grid_low_memory_mode= args.param_grid_low_memory_mode, parameter_search_strategy=args.parameter_search_strategy, parameter_search_n_iter=args.parameter_search_n_iter, device=args.device) 
 
     if args.feature_importance_analysis:
         if args.annotation:

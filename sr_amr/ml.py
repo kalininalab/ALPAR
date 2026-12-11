@@ -187,7 +187,38 @@ def decision_tree(binary_mutation_table, phenotype_table, antibiotic, random_see
     pickle.dump(clf, open(model_file, 'wb'))
 
 
-def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed, cv_split, test_size, output_folder, n_jobs, temp_folder, ram, model_type, feature_importance_analysis=False, save_model=False, resampling_strategy="holdout", custom_scorer="MCC", fia_repeats=5, n_estimators=100, max_depth=2, min_samples_leaf=1, min_samples_split=2, kernel="linear", optimization=False, train=[], test=[], validation=[], same_setup_run_count=1, stratify=True, feature_importance_analysis_strategy="gini", important_feature_limit = 10, param_grid_size = "small", param_grid_low_memory_mode = False, device="cpu", parameter_search_strategy="grid_search", parameter_search_n_iter=20):
+def _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, params_text):
+    """Writes the best parameters found on the validation set."""
+    with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
+        param_file.write(f"Best {custom_scorer} validation result for {antibiotic}: {best_result}\n")
+        param_file.write(f"Parameters: {params_text}\n")
+
+
+def _holdout_search(estimator, param_grid, X_train, y_train, X_validation, y_validation, scoring_function):
+    """
+    Parameter selection on the validation set. Every candidate is trained on the
+    train set only and scored on the validation set; the test set is never touched.
+    Only the best model is kept in memory.
+    Returns (best_model, best_params, best_score).
+    """
+    from sklearn.base import clone
+    from sklearn.model_selection import ParameterGrid
+
+    best_score = -float("inf")
+    best_model = None
+    best_params = None
+    candidates = list(ParameterGrid(param_grid))
+    for i, params in enumerate(candidates, 1):
+        print(f"Training model {i} / {len(candidates)} with parameters: {params}")
+        model = clone(estimator).set_params(**params)
+        model.fit(X_train, y_train)
+        score = scoring_function(y_validation, model.predict(X_validation))
+        if score > best_score:
+            best_score, best_model, best_params = score, model, params
+    return best_model, best_params, best_score
+
+
+def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed, cv_split, test_size, output_folder, n_jobs, temp_folder, ram, model_type, feature_importance_analysis=False, save_model=False, resampling_strategy="holdout", custom_scorer="MCC", fia_repeats=5, n_estimators=100, max_depth=2, min_samples_leaf=1, min_samples_split=2, kernel="linear", optimization=False, train=[], test=[], validation=[], validation_size=0.1, same_setup_run_count=1, stratify=True, feature_importance_analysis_strategy="gini", important_feature_limit = 10, param_grid_size = "small", param_grid_low_memory_mode = False, device="cpu", parameter_search_strategy="grid_search", parameter_search_n_iter=20):
     import sklearn.model_selection
     import sklearn.metrics
     from sklearn.inspection import permutation_importance
@@ -239,88 +270,44 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
     genotype_array = np.array([list(map(int, genotypes)) for genotypes in genotype_data.values()])
     phenotype_array = np.array([int(phenotypes[antibiotic_index]) for phenotypes in phenotype_data.values()])
 
+    def _collect(strain_list):
+        X_list, y_list = [], []
+        for strain in strain_list:
+            if strain in strain_to_index:
+                idx = strain_to_index[strain]
+                X_list.append(genotype_array[idx])
+                y_list.append(phenotype_array[idx])
+        return np.array(X_list, dtype=int), np.array(y_list, dtype=int)
+
     if len(train) == 0 and len(test) == 0:
-        X = genotype_array[:, :].astype(int)
-        y = phenotype_array[:].astype(int)
+        # Random split: test set first, then the validation set out of the remaining data
+        test_size_f = float(test_size)
+        validation_size_f = float(validation_size)
+        if test_size_f + validation_size_f >= 1:
+            raise ValueError("test_train_split + validation_split must be smaller than 1.")
 
-        if stratify:
-            X_train, X_test, y_train, y_test = sklearn.model_selection.train_test_split(
-            genotype_array, phenotype_array, random_state=random_seed, test_size=float(test_size), stratify=phenotype_array)
-        else:
-            X_train, X_test, y_train, y_test = sklearn.model_selection.train_test_split(
-            genotype_array, phenotype_array, random_state=random_seed, test_size=float(test_size))
-
-    elif len(train) > 0 and len(test) > 0 and len(validation) > 0:
-        X_train = []
-        y_train = []
-        X_test = []
-        y_test = []
-        X_validation = []
-        y_validation = []
-
-        train_strains_to_be_used = []
-        test_strains_to_be_used = []
-        validation_strains_to_be_used = []
-
-        for train_strain in train:
-            if train_strain in strain_to_index:
-                train_strains_to_be_used.append(train_strain)
-                idx = strain_to_index[train_strain]
-                X_train.append(genotype_array[idx])  # Append the list of genotypes using the index
-                y_train.append(phenotype_array[idx])  # Append the phenotype value using the index
-
-        for test_strain in test:
-            if test_strain in strain_to_index:
-                test_strains_to_be_used.append(test_strain)
-                idx = strain_to_index[test_strain]
-                X_test.append(genotype_array[idx])  # Append the list of genotypes using the index
-                y_test.append(phenotype_array[idx])  # Append the phenotype value using the index
-        
-        for validation_strain in validation:
-            if validation_strain in strain_to_index:
-                validation_strains_to_be_used.append(validation_strain)
-                idx = strain_to_index[validation_strain]
-                X_validation.append(genotype_array[idx])  # Append the list of genotypes using the index
-                y_validation.append(phenotype_array[idx])  # Append the phenotype value using the index
-
-        # Convert lists to numpy arrays
-        X_train = np.array(X_train, dtype=int)
-        y_train = np.array(y_train, dtype=int)
-        X_test = np.array(X_test, dtype=int)
-        y_test = np.array(y_test, dtype=int)
-        X_validation = np.array(X_validation, dtype=int)
-        y_validation = np.array(y_validation, dtype=int)
+        X_trainval, X_test, y_trainval, y_test = sklearn.model_selection.train_test_split(
+            genotype_array, phenotype_array, random_state=random_seed, test_size=test_size_f,
+            stratify=phenotype_array if stratify else None)
+        X_train, X_validation, y_train, y_validation = sklearn.model_selection.train_test_split(
+            X_trainval, y_trainval, random_state=random_seed, test_size=validation_size_f / (1 - test_size_f),
+            stratify=y_trainval if stratify else None)
 
     else:
-        X_train = []
-        y_train = []
-        X_test = []
-        y_test = []
+        X_train, y_train = _collect(train)
+        X_validation, y_validation = _collect(validation)
+        X_test, y_test = _collect(test)
 
-        train_strains_to_be_used = []
-        test_strains_to_be_used = []
+        if len(y_validation) == 0:
+            print("Warning: No validation strains were found. A validation set is randomly carved out of the train set, "
+                  "which does not account for relatedness between strains. Provide a validation split (--sail or "
+                  "--validation_strains_file) to avoid information leakage.")
+            X_train, X_validation, y_train, y_validation = sklearn.model_selection.train_test_split(
+                X_train, y_train, random_state=random_seed, test_size=float(validation_size),
+                stratify=y_train if stratify else None)
 
-        for train_strain in train:
-            if train_strain in strain_to_index:
-                train_strains_to_be_used.append(train_strain)
-                idx = strain_to_index[train_strain]
-                X_train.append(genotype_array[idx])  # Append the list of genotypes using the index
-                y_train.append(phenotype_array[idx])  # Append the phenotype value using the index
+    print(f"Train set size: {len(y_train)}, validation set size: {len(y_validation)}, test set size: {len(y_test)}")
 
-        for test_strain in test:
-            if test_strain in strain_to_index:
-                test_strains_to_be_used.append(test_strain)
-                idx = strain_to_index[test_strain]
-                X_test.append(genotype_array[idx])  # Append the list of genotypes using the index
-                y_test.append(phenotype_array[idx])  # Append the phenotype value using the index
-
-        # Convert lists to numpy arrays
-        X_train = np.array(X_train, dtype=int)
-        y_train = np.array(y_train, dtype=int)
-        X_test = np.array(X_test, dtype=int)
-        y_test = np.array(y_test, dtype=int)
-
-    
     mcc_scorer = make_scorer(matthews_corrcoef)
     accuracy_scorer = make_scorer(accuracy_score)
     f1_scorer = make_scorer(f1_score)
@@ -373,16 +360,15 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                 rf_cls = RandomForestClassifier(class_weight={0: sum(y_train), 1: len( y_train) - sum(y_train)}, n_estimators=parameter_sample['n_estimators'], max_depth=parameter_sample['max_depth'], min_samples_leaf=parameter_sample['min_samples_leaf'], min_samples_split=parameter_sample['min_samples_split'], max_features=parameter_sample['max_features']
                 )
                 rf_cls.fit(X_train, y_train)
-                y_hat = rf_cls.predict(X_test)
-                current_score = scoring_function(y_test, y_hat)
+                y_val_hat = rf_cls.predict(X_validation)
+                current_score = scoring_function(y_validation, y_val_hat)
 
                 if current_score > best_result:
                     best_result = current_score
                     bst = rf_cls
-                    with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                        param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                        param_file.write(f"Parameters: max_depth={parameter_sample['max_depth']}, min_samples_leaf={parameter_sample['min_samples_leaf']}, min_samples_split={parameter_sample['min_samples_split']}, n_estimators={parameter_sample['n_estimators']}, max_features={parameter_sample['max_features']}\n")
-                        best_y_hat = y_hat
+                    _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"max_depth={parameter_sample['max_depth']}, min_samples_leaf={parameter_sample['min_samples_leaf']}, min_samples_split={parameter_sample['min_samples_split']}, n_estimators={parameter_sample['n_estimators']}, max_features={parameter_sample['max_features']}")
+            rf_cls = bst
+            y_hat = rf_cls.predict(X_test)
         else:
             if param_grid_low_memory_mode:
                 best_result = -1
@@ -397,16 +383,15 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                                     )
                                     print(f"Training model with parameters: max_depth={temp_max_depth}, min_samples_leaf={temp_min_samples_leaf}, min_samples_split={temp_min_samples_split}, n_estimators={temp_n_estimators}, max_features={temp_max_features}")
                                     rf_cls.fit(X_train, y_train)
-                                    y_hat = rf_cls.predict(X_test)
-                                    current_score = scoring_function(y_test, y_hat)
+                                    y_val_hat = rf_cls.predict(X_validation)
+                                    current_score = scoring_function(y_validation, y_val_hat)
 
                                     if current_score > best_result:
                                         best_result = current_score
                                         bst = rf_cls
-                                        with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                                            param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                                            param_file.write(f"Parameters: max_depth={temp_max_depth}, min_samples_leaf={temp_min_samples_leaf}, min_samples_split={temp_min_samples_split}, n_estimators={temp_n_estimators}, max_features={temp_max_features}\n")
-                                            best_y_hat = y_hat
+                                        _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"max_depth={temp_max_depth}, min_samples_leaf={temp_min_samples_leaf}, min_samples_split={temp_min_samples_split}, n_estimators={temp_n_estimators}, max_features={temp_max_features}")
+                rf_cls = bst
+                y_hat = rf_cls.predict(X_test)
             else:
                 rf_cls = RandomForestClassifier(class_weight={0: sum(y_train), 1: len(
                     y_train) - sum(y_train)}, n_estimators=n_estimators, max_depth=max_depth, min_samples_leaf=min_samples_leaf, min_samples_split=min_samples_split)
@@ -419,7 +404,8 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                         rf_cls, param_grid, cv=cv_split, scoring=scorer)
                     grid_search.fit(X_train, y_train)
 
-                    y_hat = grid_search.predict(X_test)
+                    rf_cls = grid_search.best_estimator_
+                    y_hat = rf_cls.predict(X_test)
 
                 else:
 
@@ -479,16 +465,14 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                     n_estimators=parameter_sample['n_estimators']
                 )
                 xgb_model.fit(X_train, y_train)
-                y_hat = xgb_model.predict(X_test)
-                current_score = selected_scorer(y_test, y_hat)
+                y_val_hat = xgb_model.predict(X_validation)
+                current_score = scoring_function(y_validation, y_val_hat)
 
                 if current_score > best_result:
                     best_result = current_score
                     bst = xgb_model
-                    with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                        param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                        param_file.write(f"Parameters: max_depth={parameter_sample['max_depth']}, min_child_weight={parameter_sample['min_child_weight']}, subsample={parameter_sample['subsample']}, colsample_bytree={parameter_sample['colsample_bytree']}, eta={parameter_sample['eta']}, n_estimators={parameter_sample['n_estimators']}\n")
-                    best_y_hat = y_hat
+                    _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"max_depth={parameter_sample['max_depth']}, min_child_weight={parameter_sample['min_child_weight']}, subsample={parameter_sample['subsample']}, colsample_bytree={parameter_sample['colsample_bytree']}, eta={parameter_sample['eta']}, n_estimators={parameter_sample['n_estimators']}")
+            y_hat = bst.predict(X_test)
 
         else:
             if param_grid_low_memory_mode:
@@ -520,17 +504,15 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                                             n_estimators=temp_n_estimators
                                         )
                                         xgb_model.fit(X_train, y_train)
-                                        y_hat = xgb_model.predict(X_test)
-                                        current_score = scoring_function(y_test, y_hat)
+                                        y_val_hat = xgb_model.predict(X_validation)
+                                        current_score = scoring_function(y_validation, y_val_hat)
 
                                         if current_score > best_result:
                                             best_result = current_score
                                             bst = xgb_model
-                                            with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                                                param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                                                param_file.write(f"Parameters: max_depth={temp_max_depth}, min_child_weight={temp_min_child_weight}, subsample={temp_subsample}, colsample_bytree={temp_colsample_bytree}, eta={temp_eta}, n_estimators={temp_n_estimators}\n")
-                                            best_y_hat = y_hat
+                                            _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"max_depth={temp_max_depth}, min_child_weight={temp_min_child_weight}, subsample={temp_subsample}, colsample_bytree={temp_colsample_bytree}, eta={temp_eta}, n_estimators={temp_n_estimators}")
                                         current_number_of_processed_combinations += 1
+                y_hat = bst.predict(X_test)
 
             else:
                 # Initialize the XGBoost classifier
@@ -543,15 +525,7 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                 )
 
                 if resampling_strategy == "cv":
-                    grid_search = GridSearchCV(
-                        estimator=xgb_model,
-                        param_grid=param_grid,
-                        scoring=selected_scorer, 
-                        cv=cv_split, 
-                        verbose=1,
-                        n_jobs=n_jobs
-                    )
-                else:
+                    # Inner cross-validation on the train set only
                     grid_search = GridSearchCV(
                         estimator=xgb_model,
                         param_grid=param_grid,
@@ -560,11 +534,13 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                         verbose=1,
                         n_jobs=n_jobs
                     )
-
-                grid_search.fit(X_train, y_train)
-
-                # Get the best parameters and update the params dictionary
-                best_params = grid_search.best_params_
+                    grid_search.fit(X_train, y_train)
+                    best_params = grid_search.best_params_
+                    best_validation_score = grid_search.best_score_
+                else:
+                    # Parameter selection on the validation set
+                    _, best_params, best_validation_score = _holdout_search(
+                        xgb_model, param_grid, X_train, y_train, X_validation, y_validation, scoring_function)
 
                 # Train the final model with the best parameters
                 bst = xgb.train(best_params, dtrain, num_boost_round=n_estimators)
@@ -572,10 +548,8 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                 # Predict on the test set
                 y_hat = bst.predict(dtest)
                 y_hat = np.round(y_hat)
-                best_custom_score = scoring_function(y_test, y_hat)
-                with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                    param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_custom_score}\n")
-                    param_file.write(f"Parameters: {best_params}\n")
+                best_result = best_validation_score
+                _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"{best_params}")
 
 
     elif model_type == "svm":
@@ -592,9 +566,9 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                 y_train) - sum(y_train)}, kernel=kernel, C=c_val)
             svm_cls.fit(X_train, y_train)
 
-            y_hat = svm_cls.predict(X_test)
+            y_val_hat = svm_cls.predict(X_validation)
 
-            cur_mcc_val = sklearn.metrics.matthews_corrcoef(y_test, y_hat)
+            cur_mcc_val = sklearn.metrics.matthews_corrcoef(y_validation, y_val_hat)
             if cur_mcc_val > best_model_mcc:
                 best_model_mcc = cur_mcc_val
                 best_model = svm_cls
@@ -621,10 +595,7 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
             y_hat = grid_search.predict(X_test)
 
         else:
-            if len(validation) > 0:
-                gb_cls.fit(X_train, y_train, eval_set=[(X_validation, y_validation)], early_stopping_rounds=10)
-            else:
-                gb_cls.fit(X_train, y_train)
+            gb_cls.fit(X_train, y_train)
 
             y_hat = gb_cls.predict(X_test)
 
@@ -697,17 +668,15 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                     n_jobs=n_jobs
                 )
                 lr_cls.fit(X_train, y_train)
-                y_hat = lr_cls.predict(X_test)
-                current_score = scoring_function(y_test, y_hat)
+                y_val_hat = lr_cls.predict(X_validation)
+                current_score = scoring_function(y_validation, y_val_hat)
 
                 if current_score > best_result:
                     best_result = current_score
                     best_lr_model = lr_cls
-                    with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                        param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                        param_file.write(f"Parameters: penalty={parameter_sample['penalty']}, C={parameter_sample['C']}\n")
-                    best_y_hat = y_hat
+                    _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"penalty={parameter_sample['penalty']}, C={parameter_sample['C']}")
             lr_cls = best_lr_model
+            y_hat = lr_cls.predict(X_test)
 
         else:
             if param_grid_low_memory_mode:
@@ -726,47 +695,51 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                             n_jobs=n_jobs
                         )
                         lr_cls.fit(X_train, y_train)
-                        y_hat = lr_cls.predict(X_test)
-                        current_score = scoring_function(y_test, y_hat)
+                        y_val_hat = lr_cls.predict(X_validation)
+                        current_score = scoring_function(y_validation, y_val_hat)
 
                         if current_score > best_result:
                             best_result = current_score
                             best_lr_model = lr_cls
-                            with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                                param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_result}\n")
-                                param_file.write(f"Parameters: penalty={temp_penalty}, C={temp_C}\n")
-                            best_y_hat = y_hat
+                            _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"penalty={temp_penalty}, C={temp_C}")
                 lr_cls = best_lr_model
+                y_hat = lr_cls.predict(X_test)
             else:
                 base_lr = LogisticRegression(solver=solver_to_use, class_weight='balanced', random_state=random_seed, max_iter=2000)
                 
                 if 'elasticnet' in param_grid['penalty']:
                     param_grid['l1_ratio'] = [0.5]
 
-                grid_search = GridSearchCV(
-                    estimator=base_lr,
-                    param_grid=cv_param_grid,
-                    scoring=selected_scorer,
-                    cv=cv_split if resampling_strategy == "cv" else 3, # Fallback to 3-fold if holdout uses grid search
-                    verbose=1,
-                    n_jobs=n_jobs
-                )
-                grid_search.fit(X_train, y_train)
-                
-                lr_cls = grid_search.best_estimator_
+                if resampling_strategy == "cv":
+                    # Inner cross-validation on the train set only
+                    grid_search = GridSearchCV(
+                        estimator=base_lr,
+                        param_grid=cv_param_grid,
+                        scoring=selected_scorer,
+                        cv=cv_split,
+                        verbose=1,
+                        n_jobs=n_jobs
+                    )
+                    grid_search.fit(X_train, y_train)
+                    lr_cls = grid_search.best_estimator_
+                    best_params = grid_search.best_params_
+                    best_result = grid_search.best_score_
+                else:
+                    # Parameter selection on the validation set
+                    lr_cls, best_params, best_result = _holdout_search(
+                        base_lr, cv_param_grid, X_train, y_train, X_validation, y_validation, scoring_function)
+
                 y_hat = lr_cls.predict(X_test)
-                best_custom_score = scoring_function(y_test, y_hat)
-                
-                with open(os.path.join(output_folder, f"{output_file_template}_best_params.txt"), "w") as param_file:
-                    param_file.write(f"Best {custom_scorer} result for {antibiotic}: {best_custom_score}\n")
-                    param_file.write(f"Parameters: {grid_search.best_params_}\n")
+                _write_best_params(output_folder, output_file_template, custom_scorer, antibiotic, best_result, f"{best_params}")
 
     outfile = os.path.join(output_folder, f"{output_file_template}_Result")
     
-    if best_y_hat is not None:
-        output_file_writer(outfile, y_test, best_y_hat)
-    else:
-        output_file_writer(outfile, y_test, y_hat)
+    output_file_writer(outfile, y_test, y_hat)
+
+    best_params_file = os.path.join(output_folder, f"{output_file_template}_best_params.txt")
+    if os.path.exists(best_params_file):
+        with open(best_params_file, "a") as param_file:
+            param_file.write(f"Test {custom_scorer} result for {antibiotic}: {scoring_function(y_test, y_hat)}\n")
 
     if save_model:
         if model_type == "rf":

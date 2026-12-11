@@ -197,7 +197,7 @@ Available classification algorithms: Random Forest, Support Vector Machine, and 
     - **Parameter optimization**, ``--parameter_optimization``: Parameter optimization for the model with `autosklearn <https://automl.github.io/auto-sklearn/master/index.html>`_.
     - **Save model**, ``--save_model``: Save the trained model.
     - **Feature importance analysis**, ``--feature_importance_analysis``: Analyze important features in the model with Gini importance (for RF, GB & XGB) or permutation importance (for SVM, RF, GB & XGB).
-    - **Datasail**, ``--sail``: Splits data into training and test sets against information leakage to train better models. Requires a text file that contains the path of each strain per line. It can be found in the ``create_binary_tables`` output path as ``strains.txt``.
+    - **Datasail**, ``--sail``: Splits data into training, validation and test sets against information leakage to train better models. Parameters are selected on the validation set (``--validation_split``, default 0.10) and the test set (``--test_train_split``, default 0.10) is only used for the final evaluation. If DataSAIL cannot split the data, it is retried with more relaxed epsilon/delta values (and without stratification if ``--sail_stratify`` was used); if that also fails, a random split is used and a warning is printed (attempts are logged in ``datasail/datasail_attempts.log``). Requires a text file that contains the path of each strain per line. It can be found in the ``create_binary_tables`` output path as ``strains.txt``.
 
     More optional arguments can be found in the help page:
 
