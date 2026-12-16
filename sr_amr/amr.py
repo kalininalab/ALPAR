@@ -58,6 +58,8 @@ def main():
     parser_automatix.add_argument('--only_variants', action='store_true', help='only creates binary mutation table with mutations, without gene presence absence information, default=False')
     
     parser_automatix.add_argument('--no_feature_importance_analysis', action='store_true',help='do not run feature importance analysis on ML step, default=False')
+    parser_automatix.add_argument('--important_feature_limit', type=int,
+                                  help='number of reported maximum number of features in FIA file, if want all > 0.0, use -1, default=25', default=25)
     parser_automatix.add_argument(
         '--temp', type=str, help='path of the temporary directory, default=output_folder/temp')
     parser_automatix.add_argument(

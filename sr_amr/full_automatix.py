@@ -279,6 +279,8 @@ def automatix_runner(args):
                     if args.sail_stratify:
                         ml_script += " --sail_stratify"
 
+                ml_script += f" --important_feature_limit {args.important_feature_limit}"
+
                 print(f"Running {algorithm} for {abiotic}...")
                 run_command(ml_script, f"Running {algorithm} for {abiotic} failed!")
                 run_status_writer(f"{args.output}/status.txt", f"{algorithm} done for {abiotic}")
