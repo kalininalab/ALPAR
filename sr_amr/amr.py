@@ -80,6 +80,7 @@ def main():
     parser_automatix.add_argument('--qc_max_contigs', type=int, help='maximum allowed number of contigs, default=500', default=500)
 
     parser_automatix.add_argument('--no_datasail', action='store_true', help='splits data randomly instead of using genomic distances, default=False')
+    parser_automatix.add_argument('--sail_stratify', action='store_true', help='whether to stratify the datasail split, default=False')
     parser_automatix.add_argument('--verbosity', type=int,
                                   help='verbosity level, default=1', default=1)
     parser_automatix.set_defaults(func=fully_automated_pipeline)
@@ -1328,6 +1329,18 @@ datasail_pre_precessor(
             import pandas as pd
             phenotype_df = pd.read_csv(f'{args.phenotype}', sep='\t', index_col=0)
             phenotype_df_dict = phenotype_df.T.to_dict(orient='index')
+            for antibiotic_key in phenotype_df_dict:
+                filtered = {}
+                for strain, value in phenotype_df_dict[antibiotic_key].items():
+                    if value is None or pd.isna(value):
+                        continue
+                    try:
+                        if float(value) == 2.0:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    filtered[strain] = value
+                phenotype_df_dict[antibiotic_key] = filtered
         else:
             phenotype_df_dict = None
         

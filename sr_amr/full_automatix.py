@@ -276,6 +276,8 @@ def automatix_runner(args):
 
                 if not args.no_datasail:
                     ml_script += f" --sail '{args.output}/strains.txt'"
+                    if args.sail_stratify:
+                        ml_script += " --sail_stratify"
 
                 print(f"Running {algorithm} for {abiotic}...")
                 run_command(ml_script, f"Running {algorithm} for {abiotic} failed!")
