@@ -818,8 +818,8 @@ def combined_ml(binary_mutation_table, phenotype_table, antibiotic, random_seed,
                 if param_grid_low_memory_mode:
                     importances = bst.feature_importances_
                 else:
-                    importance_scores = bst.get_score(importance_type='weight')
-                    print("Raw XGB scores:", importance_scores)
+                    booster = bst.get_booster() if hasattr(bst, "get_booster") else bst
+                    importance_scores = booster.get_score(importance_type='weight')
                     importances = np.array([importance_scores.get(feature, 0) for feature in feature_names])
 
             if model_type != "svm" and model_type != "histgb" and model_type != "lr":
